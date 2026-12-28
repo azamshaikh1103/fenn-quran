@@ -101,7 +101,7 @@ pub fn start(
 const POLL: Duration = Duration::from_millis(200);
 const STALL: Duration = Duration::from_secs(20);
 
-fn safe_url(url: &str) -> Option<String> {
+pub fn safe_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;

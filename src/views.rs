@@ -470,28 +470,47 @@ impl App {
             .filter(|_| st.notch && st.notch_translation)?;
         Some(Request::Translation(s, st.translations.first()?.clone()))
     }
-    fn has_lyrics(&self) -> bool {
-        self.lyrics_request()
-            .is_some_and(|key| self.data(&key).is_some())
+    pub(crate) fn has_lyrics(&self) -> bool {
+        self.track.as_ref().is_some_and(|t| {
+            Some(&t.request) == self.lyrics_request().as_ref() && t.reciter == self.player.reciter
+        })
     }
-    pub(crate) fn lyrics_track(&self, request: Request, artist: &str) -> Option<Track> {
-        let Request::Translation(s, _) = &request else {
-            return None;
-        };
+    /// The surah's lyrics, once its translation and the length of its audio are in.
+    pub(crate) fn lyrics_track(&self) -> Option<Track> {
+        let request = self.lyrics_request()?;
+        let [s, a] = self.player.verse.filter(|_| self.player.length > 0)?;
         let data = self.data(&request)?;
         let ayahs: Vec<&str> = rows(if data.is_array() { data } else { &data["ayahs"] })
             .iter()
             .map(plain)
             .collect();
-        let intro = if matches!(s, 1 | 9) { "" } else { "Bismillah" };
-        let (synced, slots) = surah_lyrics(intro, &ayahs);
-        let total = slots.last().map_or(0, |(start, length)| start + length);
+        let sizes = Request::Sizes(s, self.player.reciter.clone());
+        let sizes: Vec<u64> = match self.data(&sizes) {
+            Some(sizes) => rows(sizes).iter().map(numeral).collect(),
+            None if self.errors.contains_key(&sizes) => vec![],
+            None => return None,
+        };
+        // The open file's size and length give the bitrate for the rest.
+        let current = if self.player.basmala { 0 } else { usize::from(a) };
+        let lengths: Vec<u64> = match sizes.get(current) {
+            Some(&size) if size > 0 => sizes
+                .iter()
+                .map(|other| other * self.player.length / size)
+                .collect(),
+            _ => vec![],
+        };
+        let intro = if matches!(s, 1 | 9) || !self.store.settings.basmala_audio {
+            ""
+        } else {
+            "Bismillah"
+        };
+        let (synced, slots) = surah_lyrics(intro, &ayahs, &lengths);
         Some(Track {
             request,
-            artist: artist.into(),
+            reciter: self.player.reciter.clone(),
             synced,
+            total: slots.last().map_or(0, |(start, length)| start + length),
             slots,
-            total,
         })
     }
     /// Where the current ayah sits in the track Windows shows.
@@ -2872,7 +2891,7 @@ fn lyric(text: &str, progress: f64) -> Option<String> {
 /// A surah's translation as one track of synced lyrics.
 pub(crate) struct Track {
     pub request: Request,
-    pub artist: String,
+    pub reciter: String,
     pub synced: String,
     /// Start and length of the Bismillah, then of each ayah, in milliseconds.
     pub slots: Vec<(u64, u64)>,
@@ -2885,32 +2904,31 @@ fn plain(value: &Value) -> &str {
         .or_else(|| value[0].as_str())
         .unwrap_or_default()
 }
-/// LRC lyrics for a surah. How long each ayah is recited isn't known ahead, so it
-/// gets a slot by the length of its translation, and playback is mapped onto that.
-fn surah_lyrics(intro: &str, ayahs: &[&str]) -> (String, Vec<(u64, u64)>) {
-    let parts: Vec<_> = std::iter::once(&intro)
-        .chain(ayahs)
-        .map(|text| lyric_lines(text))
-        .collect();
-    let letters = |lines: &[String]| lines.iter().map(|l| l.chars().count() as u64).sum::<u64>();
-    // LRC minutes have two digits, so a long surah gets less time per letter.
-    let all: u64 = parts.iter().map(|lines| letters(lines)).sum();
-    let pace = (5_000_000 / all.max(1)).clamp(1, 110);
+/// LRC lyrics for a surah, given the length of its Bismillah and of each ayah.
+/// Where a length is missing, the translation's length stands in for it.
+fn surah_lyrics(intro: &str, ayahs: &[&str], lengths: &[u64]) -> (String, Vec<(u64, u64)>) {
     let mut start = 0;
     let mut timed = vec![];
     let mut slots = vec![];
-    for lines in parts {
-        let length = (letters(&lines) * pace).max(1000);
+    for (i, text) in std::iter::once(&intro).chain(ayahs).enumerate() {
+        let lines = lyric_lines(text);
+        let letters: u64 = lines.iter().map(|l| l.chars().count() as u64).sum();
+        let length = match lengths.get(i) {
+            _ if i == 0 && intro.is_empty() => 0,
+            Some(&known) if known > 0 => known,
+            _ => (letters * 110).max(1000),
+        };
         slots.push((start, length));
-        let mut at = start;
+        let mut before = 0;
         for line in lines {
+            let at = start + length * before / letters;
             timed.push(format!(
                 "[{:02}:{:02}.{:02}] {line}",
                 at / 60_000,
                 at / 1000 % 60,
                 at / 10 % 100
             ));
-            at += line.chars().count() as u64 * pace;
+            before += line.chars().count() as u64;
         }
         start += length;
     }
@@ -2974,17 +2992,18 @@ mod tests {
     fn a_surah_is_one_track_with_a_slot_per_ayah() {
         let long = "a".repeat(40);
         let two = format!("{long} {long}");
-        let (synced, slots) = surah_lyrics("Bismillah", &[&two, "", "Short"]);
+        let ayahs = [two.as_str(), "", "Short"];
+        let (synced, slots) = surah_lyrics("Bismillah", &ayahs, &[5000, 60_000, 2000, 3000]);
         assert_eq!(
             synced,
-            format!("[00:00.00] Bismillah\n[00:01.00] {long}\n[00:05.40] {long}\n[00:10.80] Short")
+            format!("[00:00.00] Bismillah\n[00:05.00] {long}\n[00:35.00] {long}\n[01:07.00] Short")
         );
         assert_eq!(
             slots,
-            [(0, 1000), (1000, 8800), (9800, 1000), (10800, 1000)]
+            [(0, 5000), (5000, 60_000), (65_000, 2000), (67_000, 3000)]
         );
-        let (synced, slots) = surah_lyrics("", &vec![two.as_str(); 2000]);
-        assert_eq!(slots.len(), 2001);
-        assert!(synced.lines().all(|l| l.as_bytes()[3] == b':'));
+        // Without a Bismillah or known lengths.
+        let (_, slots) = surah_lyrics("", &ayahs, &[]);
+        assert_eq!(slots, [(0, 0), (0, 8800), (8800, 1000), (9800, 1000)]);
     }
 }

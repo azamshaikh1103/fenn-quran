@@ -28,6 +28,7 @@ pub enum Request {
     Text(u16),
     Translation(u16, String),
     Audio(u16, String),
+    Sizes(u16, String),
     Search(String, String),
 }
 type Result<T> = std::result::Result<T, String>;
@@ -473,6 +474,39 @@ impl Api {
             Err("Unknown reciter.".into())
         }
     }
+    /// Bytes in the Bismillah's audio file, then in each ayah's. A reciter's files
+    /// share a bitrate, so these give every ayah's length once one is known.
+    fn sizes(&self, s: u16, reciter: &str) -> Result<Value> {
+        let key = format!("size:{reciter}:{s}:v1");
+        if let Some(sizes) = self.get(&key, Some(30 * DAY)) {
+            return Ok(sizes);
+        }
+        let first = |urls: &Value| {
+            rows(urls)
+                .iter()
+                .find_map(|u| crate::audio::safe_url(u.as_str()?))
+        };
+        let mut urls = vec![first(&self.audio(1, reciter)?[0])];
+        urls.extend(rows(&self.audio(s, reciter)?).iter().map(first));
+        let part = urls.len().div_ceil(4).max(1);
+        let sizes = thread::scope(|scope| {
+            let parts: Vec<_> = urls
+                .chunks(part)
+                .map(|urls| scope.spawn(|| http::sizes(urls)))
+                .collect();
+            parts
+                .into_iter()
+                .map(|part| {
+                    part.join()
+                        .unwrap_or_else(|_| Err("Audio sizes unavailable.".into()))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?
+        .concat();
+        let sizes = json!(sizes);
+        self.put(&key, &sizes);
+        Ok(sizes)
+    }
     fn search(&self, query: &str, edition: &str) -> Result<Value> {
         let (query, edition) = if is_arabic(query) {
             (strip_marks(query), "quran-simple-clean")
@@ -505,6 +539,7 @@ impl Api {
             Request::Text(s) => self.text(*s),
             Request::Translation(s, e) => self.translation(*s, e),
             Request::Audio(s, r) => self.audio(*s, r),
+            Request::Sizes(s, r) => self.sizes(*s, r),
             Request::Search(q, e) => self.search(q, e),
         }
     }

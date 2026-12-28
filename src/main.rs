@@ -381,6 +381,7 @@ impl App {
                 (*s == reader || Some(*s) == playing) && edition.contains(e)
             }
             Request::Audio(s, r) => r == current_reciter && (*s == 1 || Some(*s) == playing),
+            Request::Sizes(s, r) => r == current_reciter && Some(*s) == playing,
             Request::Search(_, _) => Some(key) == search,
             _ => true,
         });
@@ -390,6 +391,7 @@ impl App {
                 (*s == reader || Some(*s) == playing) && edition.contains(e)
             }
             Request::Audio(s, r) => r == current_reciter && (*s == 1 || Some(*s) == playing),
+            Request::Sizes(s, r) => r == current_reciter && Some(*s) == playing,
             Request::Search(_, _) => Some(key) == search,
             _ => true,
         });
@@ -637,26 +639,23 @@ impl App {
         if self.audio.is_none() || self.player.state == Playback::Loading {
             return;
         }
-        let lyrics = self.lyrics_request();
-        if lyrics.as_ref().is_some_and(|key| self.pending.contains(key)) {
-            return;
+        // The whole surah is one track, because Fenn takes seconds to load lyrics.
+        if !self.has_lyrics() {
+            self.track = None;
+            if let (Some(_), Some([s, _])) = (self.lyrics_request(), self.player.verse) {
+                self.request(Request::Sizes(s, self.player.reciter.clone()));
+            }
+            if let Some(track) = self.lyrics_track() {
+                self.track = Some(track);
+                if let (Some(now), Some(track)) = (self.media(), &self.track) {
+                    self.store
+                        .save_lyrics(&now.title, &now.artist, &track.synced, track.total);
+                }
+            }
         }
         let Some(now) = self.media() else {
             return;
         };
-        // The whole surah is one track, because Fenn takes seconds to load lyrics.
-        if !now.lyrics {
-            self.track = None;
-        } else if self
-            .track
-            .as_ref()
-            .is_none_or(|t| Some(&t.request) != lyrics.as_ref() || t.artist != now.artist)
-            && let Some(track) = lyrics.and_then(|key| self.lyrics_track(key, &now.artist))
-        {
-            self.store
-                .save_lyrics(&now.title, &now.artist, &track.synced, track.total);
-            self.track = Some(track);
-        }
         if self.now_playing.as_ref() != Some(&now) {
             self.command(Audio::Show(now.clone()));
             self.now_playing = Some(now);
