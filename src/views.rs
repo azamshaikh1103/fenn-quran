@@ -3,7 +3,7 @@ use crate::{
     audio::{NowPlaying, Shown, Span},
     api::{Request, is_arabic, numeral, rows, str_at},
     font::{SIZES, Style, fallback},
-    store::{PAGE, reference},
+    store::{PAGE, SPOKEN, reference},
 };
 use serde_json::{Value, json};
 
@@ -472,24 +472,37 @@ impl App {
     }
     pub(crate) fn has_lyrics(&self) -> bool {
         self.track.as_ref().is_some_and(|t| {
-            Some(&t.request) == self.lyrics_request().as_ref() && t.reciter == self.player.reciter
+            Some(&t.request) == self.lyrics_request().as_ref()
+                && t.reciter == self.player.reciter
+                && t.voice == self.voice()
         })
     }
     /// The surah's lyrics, once its translation and the length of its audio are in.
     pub(crate) fn lyrics_track(&self) -> Option<Track> {
         let request = self.lyrics_request()?;
-        let [s, a] = self.player.verse.filter(|_| self.player.length > 0)?;
+        let [s, a] = self
+            .player
+            .verse
+            .filter(|_| self.player.length > 0 && !self.player.translating)?;
         let data = self.data(&request)?;
         let ayahs: Vec<&str> = rows(if data.is_array() { data } else { &data["ayahs"] })
             .iter()
             .map(plain)
             .collect();
-        let sizes = Request::Sizes(s, self.player.reciter.clone());
-        let sizes: Vec<u64> = match self.data(&sizes) {
-            Some(sizes) => rows(sizes).iter().map(numeral).collect(),
-            None if self.errors.contains_key(&sizes) => vec![],
-            None => return None,
+        let sizes = |reciter: &str| -> Option<Vec<u64>> {
+            let key = Request::Sizes(s, reciter.to_owned());
+            match self.data(&key) {
+                Some(sizes) => Some(rows(sizes).iter().map(numeral).collect()),
+                None => self.errors.contains_key(&key).then(Vec::new),
+            }
         };
+        let voice = self.voice();
+        // The spoken translations are all 64 kbps: 8 bytes a millisecond.
+        let spoken = match &voice {
+            Some(voice) => Some(sizes(voice)?.iter().map(|size| size / 8).collect::<Vec<_>>()),
+            None => None,
+        };
+        let sizes = sizes(&self.player.reciter)?;
         // The open file's size and length give the bitrate for the rest.
         let current = if self.player.basmala { 0 } else { usize::from(a) };
         let lengths: Vec<u64> = match sizes.get(current) {
@@ -504,12 +517,13 @@ impl App {
         } else {
             "Bismillah"
         };
-        let (synced, slots) = surah_lyrics(intro, &ayahs, &lengths);
+        let (synced, slots) = surah_lyrics(intro, &ayahs, &lengths, spoken.as_deref());
         Some(Track {
             request,
             reciter: self.player.reciter.clone(),
+            voice,
             synced,
-            total: slots.last().map_or(0, |(start, length)| start + length),
+            total: slots.last().map_or(0, |s| s.start + s.recited + s.spoken),
             slots,
         })
     }
@@ -524,7 +538,12 @@ impl App {
             });
         };
         let slot = if self.player.basmala { 0 } else { usize::from(a) };
-        let &(start, length) = track.slots.get(slot)?;
+        let slot = track.slots.get(slot)?;
+        let (start, length) = if self.player.translating {
+            (slot.start + slot.recited, slot.spoken)
+        } else {
+            (slot.start, slot.recited)
+        };
         Some(Span {
             start,
             length,
@@ -537,7 +556,11 @@ impl App {
         let name = self.name(s);
         // Fenn reads lyrics once per title, so a title without them must differ.
         let title = if lyrics {
-            format!("Surah {name}")
+            let voice = self.voice();
+            match SPOKEN.iter().find(|(_, id)| Some(*id) == voice.as_deref()) {
+                Some((language, _)) => format!("Surah {name} · {language}"),
+                None => format!("Surah {name}"),
+            }
         } else {
             format!("{name} {s}:{a}")
         };
@@ -2305,6 +2328,22 @@ impl App {
                         GOLD,
                     ),
                     self.setting_row(
+                        "Spoken translation",
+                        "Read aloud after each ayah",
+                        None,
+                        "translate",
+                        GREEN,
+                    ),
+                    chips(
+                        "set:spoken",
+                        SPOKEN.map(|(label, _)| label),
+                        SPOKEN
+                            .iter()
+                            .position(|(_, id)| *id == st.spoken)
+                            .unwrap_or(0),
+                    ),
+                    divider(),
+                    self.setting_row(
                         "Show on the notch while playing",
                         "A ring and the ayah (2:255) in Fenn's top pill",
                         Some(toggle("set:notch", st.notch)),
@@ -2892,10 +2931,18 @@ fn lyric(text: &str, progress: f64) -> Option<String> {
 pub(crate) struct Track {
     pub request: Request,
     pub reciter: String,
+    pub voice: Option<String>,
     pub synced: String,
-    /// Start and length of the Bismillah, then of each ayah, in milliseconds.
-    pub slots: Vec<(u64, u64)>,
+    /// The Bismillah, then each ayah.
+    pub slots: Vec<Slot>,
     pub total: u64,
+}
+/// An ayah's place in the track, in milliseconds.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Slot {
+    pub start: u64,
+    pub recited: u64,
+    pub spoken: u64,
 }
 /// QuranEnc rows with footnotes are [translation, footnotes].
 fn plain(value: &Value) -> &str {
@@ -2904,33 +2951,54 @@ fn plain(value: &Value) -> &str {
         .or_else(|| value[0].as_str())
         .unwrap_or_default()
 }
-/// LRC lyrics for a surah, given the length of its Bismillah and of each ayah.
-/// Where a length is missing, the translation's length stands in for it.
-fn surah_lyrics(intro: &str, ayahs: &[&str], lengths: &[u64]) -> (String, Vec<(u64, u64)>) {
+/// LRC lyrics for a surah, given the length of its Bismillah and of each ayah, and
+/// of each ayah's spoken translation if there is one. Where a length is missing,
+/// the translation's length stands in for it.
+fn surah_lyrics(
+    intro: &str,
+    ayahs: &[&str],
+    recited: &[u64],
+    spoken: Option<&[u64]>,
+) -> (String, Vec<Slot>) {
     let mut start = 0;
     let mut timed = vec![];
     let mut slots = vec![];
     for (i, text) in std::iter::once(&intro).chain(ayahs).enumerate() {
         let lines = lyric_lines(text);
         let letters: u64 = lines.iter().map(|l| l.chars().count() as u64).sum();
-        let length = match lengths.get(i) {
-            _ if i == 0 && intro.is_empty() => 0,
+        let length = |known: &[u64]| match known.get(i) {
             Some(&known) if known > 0 => known,
             _ => (letters * 110).max(1000),
         };
-        slots.push((start, length));
-        let mut before = 0;
-        for line in lines {
-            let at = start + length * before / letters;
-            timed.push(format!(
-                "[{:02}:{:02}.{:02}] {line}",
-                at / 60_000,
-                at / 1000 % 60,
-                at / 10 % 100
-            ));
-            before += line.chars().count() as u64;
+        let slot = Slot {
+            start,
+            recited: if i == 0 && intro.is_empty() {
+                0
+            } else {
+                length(recited)
+            },
+            spoken: spoken.filter(|_| i > 0).map_or(0, length),
+        };
+        let mut show = |from: u64, length: u64| {
+            let mut before = 0;
+            for line in &lines {
+                let at = from + length * before / letters;
+                timed.push(format!(
+                    "[{:02}:{:02}.{:02}] {line}",
+                    at / 60_000,
+                    at / 1000 % 60,
+                    at / 10 % 100
+                ));
+                before += line.chars().count() as u64;
+            }
+        };
+        show(start, slot.recited);
+        // A single line simply stays up while the translation is read.
+        if slot.spoken > 0 && lines.len() > 1 {
+            show(start + slot.recited, slot.spoken);
         }
-        start += length;
+        start += slot.recited + slot.spoken;
+        slots.push(slot);
     }
     (timed.join("\n"), slots)
 }
@@ -3095,17 +3163,55 @@ mod tests {
         let long = "a".repeat(40);
         let two = format!("{long} {long}");
         let ayahs = [two.as_str(), "", "Short"];
-        let (synced, slots) = surah_lyrics("Bismillah", &ayahs, &[5000, 60_000, 2000, 3000]);
+        let recited = [5000, 60_000, 2000, 3000];
+        let slot = |start, recited, spoken| Slot {
+            start,
+            recited,
+            spoken,
+        };
+        let (synced, slots) = surah_lyrics("Bismillah", &ayahs, &recited, None);
         assert_eq!(
             synced,
             format!("[00:00.00] Bismillah\n[00:05.00] {long}\n[00:35.00] {long}\n[01:07.00] Short")
         );
         assert_eq!(
             slots,
-            [(0, 5000), (5000, 60_000), (65_000, 2000), (67_000, 3000)]
+            [
+                slot(0, 5000, 0),
+                slot(5000, 60_000, 0),
+                slot(65_000, 2000, 0),
+                slot(67_000, 3000, 0)
+            ]
+        );
+        // With a spoken translation, longer ayahs run through their lines again.
+        let spoken = [9000, 20_000, 1000, 4000];
+        let (synced, slots) = surah_lyrics("Bismillah", &ayahs, &recited, Some(&spoken));
+        assert_eq!(
+            synced,
+            format!(
+                "[00:00.00] Bismillah\n[00:05.00] {long}\n[00:35.00] {long}\n\
+                [01:05.00] {long}\n[01:15.00] {long}\n[01:28.00] Short"
+            )
+        );
+        assert_eq!(
+            slots,
+            [
+                slot(0, 5000, 0),
+                slot(5000, 60_000, 20_000),
+                slot(85_000, 2000, 1000),
+                slot(88_000, 3000, 4000)
+            ]
         );
         // Without a Bismillah or known lengths.
-        let (_, slots) = surah_lyrics("", &ayahs, &[]);
-        assert_eq!(slots, [(0, 0), (0, 8800), (8800, 1000), (9800, 1000)]);
+        let (_, slots) = surah_lyrics("", &ayahs, &[], None);
+        assert_eq!(
+            slots,
+            [
+                slot(0, 0, 0),
+                slot(0, 8800, 0),
+                slot(8800, 1000, 0),
+                slot(9800, 1000, 0)
+            ]
+        );
     }
 }

@@ -123,6 +123,11 @@ async function main(){
     act("set:notch_translation","change",false);
     await expect(()=>latest("badge").badge?.label==="1:11","notch translation did not turn off");
     act("set:notch_translation","change",true);
+    const spoken=()=>JSON.parse(fs.readFileSync(path.join(dir,"settings.json"))).spoken;
+    act("set:spoken","change",{index:1});
+    await expect(()=>spoken()==="aq:ur.khan","spoken translation did not turn on");
+    act("set:spoken","change",{index:0});
+    await expect(()=>spoken()==="","spoken translation did not turn off");
     act("play:1:1");
     act("nav:listen");
     act("listen:more");

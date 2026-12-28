@@ -119,6 +119,8 @@ struct Player {
     position: u64,
     length: u64,
     basmala: bool,
+    /// The spoken translation of the ayah is playing, not its recitation.
+    translating: bool,
     repeats: i32,
     range: Option<Verse>,
     range_surah: u16,
@@ -374,14 +376,19 @@ impl App {
         let playing = self.player.verse.map(|p| p[0]);
         let edition = &self.store.settings.translations;
         let current_reciter = &self.player.reciter;
+        let spoken = &self.store.settings.spoken;
         let search = self.search.as_ref();
         self.values.retain(|key, _| match key {
             Request::Text(s) => *s == 1 || *s == reader || Some(*s) == playing,
             Request::Translation(s, e) => {
                 (*s == reader || Some(*s) == playing) && edition.contains(e)
             }
-            Request::Audio(s, r) => r == current_reciter && (*s == 1 || Some(*s) == playing),
-            Request::Sizes(s, r) => r == current_reciter && Some(*s) == playing,
+            Request::Audio(s, r) => {
+                (r == current_reciter || r == spoken) && (*s == 1 || Some(*s) == playing)
+            }
+            Request::Sizes(s, r) => {
+                (r == current_reciter || r == spoken) && Some(*s) == playing
+            }
             Request::Search(_, _) => Some(key) == search,
             _ => true,
         });
@@ -390,8 +397,12 @@ impl App {
             Request::Translation(s, e) => {
                 (*s == reader || Some(*s) == playing) && edition.contains(e)
             }
-            Request::Audio(s, r) => r == current_reciter && (*s == 1 || Some(*s) == playing),
-            Request::Sizes(s, r) => r == current_reciter && Some(*s) == playing,
+            Request::Audio(s, r) => {
+                (r == current_reciter || r == spoken) && (*s == 1 || Some(*s) == playing)
+            }
+            Request::Sizes(s, r) => {
+                (r == current_reciter || r == spoken) && Some(*s) == playing
+            }
             Request::Search(_, _) => Some(key) == search,
             _ => true,
         });
@@ -433,6 +444,10 @@ impl App {
         self.player.repeats = REPEATS[self.store.settings.repeat].max(0);
         self.player.basmala =
             allow_basmala && a == 1 && !matches!(s, 1 | 9) && self.store.settings.basmala_audio;
+        self.player.translating = false;
+        if let Some(voice) = self.voice() {
+            self.errors.remove(&Request::Audio(s, voice));
+        }
         self.scope_range(s);
         if self.player.range.is_some_and(|[lo, hi]| a < lo || a > hi) {
             self.player.loop_range = false;
@@ -460,10 +475,20 @@ impl App {
         self.player.pending = true;
         self.resume_pending();
     }
-    fn audio_urls(&self, s: u16, a: u16) -> Option<Vec<String>> {
-        let list = self
-            .values
-            .get(&Request::Audio(s, self.player.reciter.clone()))?;
+    /// Who reads the translation aloud after each ayah, if anyone.
+    fn voice(&self) -> Option<String> {
+        let id = &self.store.settings.spoken;
+        (!id.is_empty() && *id != self.player.reciter).then(|| id.clone())
+    }
+    /// The translation follows the last repeat of an ayah.
+    fn translation_next(&self) -> bool {
+        !self.player.basmala
+            && !self.player.translating
+            && self.player.repeats <= 0
+            && self.voice().is_some()
+    }
+    fn audio_urls(&self, s: u16, a: u16, reciter: &str) -> Option<Vec<String>> {
+        let list = self.values.get(&Request::Audio(s, reciter.to_owned()))?;
         let urls = rows(list).get(usize::from(a.checked_sub(1)?))?;
         Some(
             rows(urls)
@@ -496,20 +521,39 @@ impl App {
                 return;
             }
         }
+        let voice = self.voice();
+        if let Some(voice) = &voice {
+            let key = Request::Audio(s, voice.clone());
+            if !self.values.contains_key(&key) && !self.errors.contains_key(&key) {
+                self.request(key);
+                return;
+            }
+        }
+        let spoken = || self.audio_urls(s, a, voice.as_deref()?);
+        let reciter = &self.player.reciter;
         let target = if self.player.basmala { [1, 1] } else { [s, a] };
-        let Some(urls) = self
-            .audio_urls(target[0], target[1])
-            .filter(|urls| !urls.is_empty())
-        else {
+        let urls = if self.player.translating {
+            spoken()
+        } else {
+            self.audio_urls(target[0], target[1], reciter)
+        };
+        let Some(urls) = urls.filter(|urls| !urls.is_empty()) else {
             self.player.pending = false;
+            if self.player.translating {
+                self.advance();
+                return;
+            }
             self.player.state = Playback::Error;
             self.player.error = Some("This reciter’s audio for this ayah is unavailable.".into());
             return;
         };
-        let next = self
-            .next_verse()
-            .and_then(|[s, a]| self.audio_urls(s, a))
-            .unwrap_or_default();
+        let next = if self.translation_next() {
+            spoken()
+        } else {
+            self.next_verse()
+                .and_then(|[s, a]| self.audio_urls(s, a, reciter))
+        }
+        .unwrap_or_default();
         self.prepare_audio();
         self.player.pending = false;
         self.command(Audio::Play {
@@ -546,6 +590,12 @@ impl App {
         let Some(current) = self.player.verse else {
             return;
         };
+        if self.translation_next() {
+            self.player.translating = true;
+            self.queue_play(0);
+            return;
+        }
+        self.player.translating = false;
         let Some(next) = self.next_verse() else {
             if self.sleep == 4 && current[1] >= self.count(current[0]) {
                 self.sleep = 0;
@@ -602,6 +652,7 @@ impl App {
         self.player.length = 0;
         self.player.pending = false;
         self.player.basmala = false;
+        self.player.translating = false;
         self.player.error = None;
     }
     fn toggle_play(&mut self) {
@@ -644,6 +695,9 @@ impl App {
             self.track = None;
             if let (Some(_), Some([s, _])) = (self.lyrics_request(), self.player.verse) {
                 self.request(Request::Sizes(s, self.player.reciter.clone()));
+                if let Some(voice) = self.voice() {
+                    self.request(Request::Sizes(s, voice));
+                }
             }
             if let Some(track) = self.lyrics_track() {
                 self.track = Some(track);
@@ -712,6 +766,7 @@ impl App {
                 self.player.state = Playback::Playing;
                 if starting
                     && !self.player.basmala
+                    && !self.player.translating
                     && let Some([s, a]) = self.player.verse
                 {
                     self.store.mark(s, a, Some(&self.player.reciter));
@@ -728,6 +783,8 @@ impl App {
                 self.last_audio_draw = Instant::now();
             }
             AudioStatus::Ended => self.advance(),
+            // A missing translation must not stop the recitation.
+            AudioStatus::Error if self.player.translating => self.advance(),
             AudioStatus::Error => {
                 self.player.state = Playback::Error;
                 self.player.error = Some(event.message);
@@ -872,6 +929,11 @@ impl App {
                 if let Some(i) = index.filter(|&i| i < REPEATS.len()) {
                     st.repeat = i;
                     self.player.repeats = REPEATS[i].max(0);
+                }
+            }
+            "spoken" => {
+                if let Some((_, id)) = index.and_then(|i| store::SPOKEN.get(i)) {
+                    st.spoken = (*id).into();
                 }
             }
             "volume" => {

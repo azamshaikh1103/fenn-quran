@@ -4,6 +4,8 @@
 
 ### Added
 - Headphone buttons, media keys and Windows' media controls work: play, pause, stop, next and previous ayah.
+- *Spoken translation* reads each ayah's translation aloud after it, in Urdu (Shamshad Ali Khan) or English. Off by
+  default.
 - The translation shows as synced lyrics in Fenn's notch and Media page while an ayah is recited. Switch:
   *Translation on the notch*. It needs Fenn's *Music in the closed notch*.
 - Media controls show the surah as one track, with its full length and the position in it.
