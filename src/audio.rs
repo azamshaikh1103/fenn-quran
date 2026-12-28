@@ -11,7 +11,7 @@ use windows::{
     Media::{
         Core::MediaSource,
         MediaPlaybackStatus, MediaPlaybackType,
-        Playback::{MediaPlayer, MediaPlayerAudioCategory},
+        Playback::{IMediaPlaybackSource, MediaPlayer, MediaPlayerAudioCategory},
         SystemMediaTransportControls, SystemMediaTransportControlsButton as Key,
     },
     core::HSTRING,
@@ -124,6 +124,7 @@ struct Deck {
     urls: Vec<String>,
     tried: usize,
     player: MediaPlayer,
+    source: Option<MediaSource>,
     length: u64,
     failed: Option<String>,
 }
@@ -135,6 +136,7 @@ impl Deck {
             urls,
             tried: 0,
             player,
+            source: None,
             length: 0,
             failed: None,
         };
@@ -170,6 +172,7 @@ impl Deck {
     /// Opens the next address that works, or records why none did.
     fn open_next(&mut self, mut error: String) {
         self.length = 0;
+        self.release();
         while let Some(url) = self.urls.get(self.tried) {
             self.tried += 1;
             let Some(safe) = safe_url(url) else {
@@ -177,9 +180,10 @@ impl Deck {
             };
             let opened = Uri::CreateUri(&HSTRING::from(safe))
                 .and_then(|uri| MediaSource::CreateFromUri(&uri))
-                .and_then(|source| self.player.SetSource(&source));
+                .and_then(|source| self.player.SetSource(&source).map(|()| source));
             match opened {
-                Ok(()) => {
+                Ok(source) => {
+                    self.source = Some(source);
                     self.failed = None;
                     return;
                 }
@@ -187,6 +191,12 @@ impl Deck {
             }
         }
         self.failed = Some(error);
+    }
+    fn release(&mut self) {
+        if let Some(source) = self.source.take() {
+            let _ = self.player.SetSource(None::<&IMediaPlaybackSource>);
+            let _ = source.Close();
+        }
     }
     fn opened(&mut self) {
         self.length = self
@@ -223,6 +233,7 @@ impl Deck {
 impl Drop for Deck {
     fn drop(&mut self) {
         let _ = self.player.Pause();
+        self.release();
         let _ = self.player.Close();
     }
 }
