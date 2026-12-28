@@ -630,12 +630,18 @@ impl App {
     }
     /// Keeps Windows' media controls on the ayah being recited.
     fn show_media(&mut self) {
-        if self.audio.is_none() {
+        // The title stays on the last ayah until the next one starts and its length is known.
+        if self.audio.is_none() || self.player.state == Playback::Loading {
             return;
         }
         let now = self.media();
         if now != self.now_playing {
             if let Some(now) = &now {
+                if let Some(synced) = &now.lyrics {
+                    let length = self.player.length;
+                    self.store
+                        .save_lyrics(&now.title, &now.artist, synced, length);
+                }
                 self.command(Audio::Show(now.clone()));
             }
             self.now_playing = now;
@@ -1335,6 +1341,7 @@ fn run(mut app: App, inbox: Receiver<Message>, mut out: impl Write) -> io::Resul
         out.flush()?;
     }
     app.command(Audio::Quit);
+    app.store.clear_lyrics();
     Ok(())
 }
 fn main() {

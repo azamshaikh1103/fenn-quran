@@ -445,6 +445,10 @@ impl App {
         self.pill_line().unwrap_or_else(|| self.ref_label())
     }
     fn pill_line(&self) -> Option<String> {
+        lyric(self.spoken()?, self.player.progress())
+    }
+    /// The translation of the ayah being recited, if the notch should show it.
+    fn spoken(&self) -> Option<&str> {
         let st = &self.store.settings;
         if !st.notch || !st.notch_translation || self.player.basmala {
             return None;
@@ -454,22 +458,33 @@ impl App {
         let value = rows(if data.is_array() { data } else { &data["ayahs"] })
             .get(usize::from(a.checked_sub(1)?))?;
         // QuranEnc rows with footnotes are [translation, footnotes].
-        let text = value.as_str().or_else(|| value[0].as_str())?;
-        lyric(text, self.player.progress())
+        value.as_str().or_else(|| value[0].as_str())
     }
-    /// While media plays, Fenn's pill shows its title in place of the plugin's
-    /// badge, so the title carries the translation line.
+    /// Fenn cuts a badge's label short, but gives lyrics room and moves them with
+    /// the recitation, so the translation goes there when it can.
+    fn as_lyrics(&self) -> Option<String> {
+        self.store.lyrics.as_ref()?;
+        if self.player.length == 0 {
+            return None;
+        }
+        Some(synced(self.spoken()?, self.player.length)).filter(|l| !l.is_empty())
+    }
     pub(crate) fn media(&self) -> Option<NowPlaying> {
         let [s, a] = self.player.verse?;
-        let place = format!("{} {s}:{a}", self.name(s));
-        let reciter = self.narrator(&self.player.reciter);
-        let (title, subtitle) = match self.pill_line().filter(|_| self.live()) {
-            Some(line) => (line, format!("{place} · {reciter}")),
-            None => (place, reciter),
+        let lyrics = self.as_lyrics();
+        let name = self.name(s);
+        // Fenn reads lyrics once per title, so a title without them must differ.
+        let title = if self.player.basmala {
+            format!("{name} · Bismillah")
+        } else if lyrics.is_some() {
+            format!("{name} · Ayah {a}")
+        } else {
+            format!("{name} {s}:{a}")
         };
         Some(NowPlaying {
             title,
-            subtitle,
+            artist: self.narrator(&self.player.reciter),
+            lyrics,
             state: match self.player.state {
                 Playback::Playing | Playback::Loading => Shown::Playing,
                 Playback::Paused => Shown::Paused,
@@ -2723,7 +2738,7 @@ impl App {
     }
     pub fn views(&self) -> Vec<(&'static str, Value)> {
         let mut output = vec![("tile", node!("tile","view":self.tile()))];
-        let badge = if self.store.settings.notch && self.live() {
+        let badge = if self.store.settings.notch && self.live() && self.as_lyrics().is_none() {
             json!({"kind":"ring","progress":self.chapter_progress(),"label":self.pill_label()})
         } else {
             Value::Null
@@ -2796,21 +2811,12 @@ impl App {
     }
 }
 /// Longest line of translation on the pill, in characters.
-const LYRIC: usize = 34;
+const LYRIC: usize = 44;
 
 /// The line of `text` being recited at `progress` (0 to 1). Recitations carry no
 /// word timing, so each line is given time in proportion to its length.
 fn lyric(text: &str, progress: f64) -> Option<String> {
-    let mut lines: Vec<String> = vec![];
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + word.chars().count() < LYRIC => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.into()),
-        }
-    }
+    let mut lines = lyric_lines(text);
     let total: usize = lines.iter().map(|l| l.chars().count()).sum();
     let mut left = progress * total as f64;
     let last = lines.pop()?;
@@ -2821,6 +2827,37 @@ fn lyric(text: &str, progress: f64) -> Option<String> {
         }
     }
     Some(last)
+}
+/// The same lines as LRC lyrics for a recitation of `length` milliseconds.
+fn synced(text: &str, length: u64) -> String {
+    let lines = lyric_lines(text);
+    let total: usize = lines.iter().map(|l| l.chars().count()).sum();
+    let mut before = 0;
+    let mut timed = vec![];
+    for line in lines {
+        let at = length * before as u64 / total as u64 / 10;
+        timed.push(format!(
+            "[{:02}:{:02}.{:02}] {line}",
+            at / 6000,
+            at / 100 % 60,
+            at % 100
+        ));
+        before += line.chars().count();
+    }
+    timed.join("\n")
+}
+fn lyric_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = vec![];
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + word.chars().count() < LYRIC => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.into()),
+        }
+    }
+    lines
 }
 fn parse_color(value: &str) -> Option<[u8; 3]> {
     let hex = value.strip_prefix('#')?;
@@ -2862,5 +2899,13 @@ mod tests {
         }
         assert_eq!(shown.join(" "), text);
         assert_eq!(lyric("  ", 0.5), None);
+    }
+    #[test]
+    fn synced_lines_share_the_recitation_by_length() {
+        let half = "a".repeat(40);
+        let text = format!("{half} {half}");
+        let expected = format!("[00:00.00] {half}\n[01:05.50] {half}");
+        assert_eq!(synced(&text, 131_000), expected);
+        assert_eq!(synced(" ", 1000), "");
     }
 }

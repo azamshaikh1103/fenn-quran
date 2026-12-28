@@ -4,7 +4,8 @@
 
 ### Added
 - Headphone buttons, media keys and Windows' media controls work: play, pause, stop, next and previous ayah.
-- The notch pill shows the translation line by line while an ayah is recited. Switch: *Translation on the notch*.
+- The translation shows as synced lyrics in Fenn's notch and Media page while an ayah is recited. Switch:
+  *Translation on the notch*. It needs Fenn's *Music in the closed notch*.
 
 ### Changed
 - Recitations play through Windows' current media player instead of the legacy MCI interface.

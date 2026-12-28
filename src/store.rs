@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -105,6 +106,9 @@ pub struct Store {
     pub settings: Settings,
     pub library: Library,
     pub dir: Option<PathBuf>,
+    /// Where Fenn keeps synced lyrics, if this version has them.
+    pub lyrics: Option<PathBuf>,
+    lyrics_file: Option<PathBuf>,
 }
 
 pub fn valid([s, a]: Verse) -> bool {
@@ -177,7 +181,39 @@ fn entry_value(s: u16, a: u16, t: f64, reciter: Option<&str>) -> Activity {
         reciter: reciter.map(str::to_owned),
     }
 }
+const LYRICS_SOURCE: &str = "Quran";
+
 impl Store {
+    /// Hands Fenn the synced lyrics for a title through its own saved lyrics,
+    /// and takes back the ones for the ayah before.
+    pub fn save_lyrics(&mut self, title: &str, artist: &str, synced: &str, length: u64) {
+        let Some(dir) = &self.lyrics else {
+            return;
+        };
+        let digest = format!("{:x}", Sha256::digest(format!("{title}\0{artist}")));
+        let path = dir.join(format!("{}.json", &digest[..24]));
+        let song = fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|v| v["miss"].is_null() && v["source"] != LYRICS_SOURCE);
+        if song {
+            return;
+        }
+        let lyrics = json!({"duration": length as f64 / 1000., "source": LYRICS_SOURCE, "synced": synced, "v": 3});
+        if let Err(error) = fs::write(&path, lyrics.to_string()) {
+            eprintln!("Could not save the translation for Fenn's lyrics: {error}");
+            return;
+        }
+        if self.lyrics_file.as_ref() != Some(&path) {
+            self.clear_lyrics();
+            self.lyrics_file = Some(path);
+        }
+    }
+    pub fn clear_lyrics(&mut self) {
+        if let Some(path) = self.lyrics_file.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
     pub fn new(dir: Option<PathBuf>) -> Self {
         let mut settings: Settings = load(dir.as_deref(), "settings.json");
         settings.arabic_size = settings.arabic_size.min(3);
@@ -230,10 +266,17 @@ impl Store {
                 }
             }
         }
+        // The plugin's folder is Fenn\plugin-data\quran; Fenn's lyrics are in Fenn\lyrics.
+        let lyrics = dir
+            .as_deref()
+            .and_then(|d| Some(d.parent()?.parent()?.join("lyrics")))
+            .filter(|d| d.is_dir());
         Self {
             settings,
             library,
             dir,
+            lyrics,
+            lyrics_file: None,
         }
     }
     pub fn save_settings(&self) {

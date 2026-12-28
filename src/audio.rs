@@ -13,6 +13,7 @@ use windows::{
         MediaPlaybackStatus, MediaPlaybackType,
         Playback::{IMediaPlaybackSource, MediaPlayer, MediaPlayerAudioCategory},
         SystemMediaTransportControls, SystemMediaTransportControlsButton as Key,
+        SystemMediaTransportControlsTimelineProperties,
     },
     core::HSTRING,
 };
@@ -37,7 +38,9 @@ pub enum Command {
 #[derive(Clone, Eq, PartialEq)]
 pub struct NowPlaying {
     pub title: String,
-    pub subtitle: String,
+    pub artist: String,
+    /// Synced lyrics for this ayah, when Fenn can show them.
+    pub lyrics: Option<String>,
     pub state: Shown,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -286,17 +289,38 @@ impl Controls {
     fn show(&self, now: &NowPlaying) -> windows::core::Result<()> {
         self.smtc.SetIsEnabled(true)?;
         let display = self.smtc.DisplayUpdater()?;
-        // Fenn looks up song lyrics online for anything typed as music.
-        display.SetType(MediaPlaybackType::Video)?;
-        let video = display.VideoProperties()?;
-        video.SetTitle(&HSTRING::from(&now.title))?;
-        video.SetSubtitle(&HSTRING::from(&now.subtitle))?;
+        // Fenn looks for lyrics for anything typed as music, and goes online when
+        // it has none saved.
+        if now.lyrics.is_some() {
+            display.SetType(MediaPlaybackType::Music)?;
+            let music = display.MusicProperties()?;
+            music.SetTitle(&HSTRING::from(&now.title))?;
+            music.SetArtist(&HSTRING::from(&now.artist))?;
+        } else {
+            display.SetType(MediaPlaybackType::Video)?;
+            let video = display.VideoProperties()?;
+            video.SetTitle(&HSTRING::from(&now.title))?;
+            video.SetSubtitle(&HSTRING::from(&now.artist))?;
+        }
         display.Update()?;
         self.smtc.SetPlaybackStatus(match now.state {
             Shown::Playing => MediaPlaybackStatus::Playing,
             Shown::Paused => MediaPlaybackStatus::Paused,
             Shown::Stopped => MediaPlaybackStatus::Stopped,
         })
+    }
+    fn timeline(&self, position: u64, length: u64, speed: f64) -> windows::core::Result<()> {
+        let time = |ms: u64| TimeSpan {
+            Duration: ms as i64 * 10_000,
+        };
+        let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
+        timeline.SetStartTime(time(0))?;
+        timeline.SetMinSeekTime(time(0))?;
+        timeline.SetEndTime(time(length))?;
+        timeline.SetMaxSeekTime(time(length))?;
+        timeline.SetPosition(time(position.min(length)))?;
+        self.smtc.SetPlaybackRate(speed)?;
+        self.smtc.UpdateTimelineProperties(&timeline)
     }
 }
 
@@ -307,6 +331,7 @@ struct Engine {
     current: Option<Playing>,
     next: Option<Deck>,
     decks: u64,
+    timed: Instant,
     volume: f64,
     speed: f64,
 }
@@ -319,6 +344,7 @@ impl Engine {
             current: None,
             next: None,
             decks: 0,
+            timed: Instant::now(),
             volume: 0.8,
             speed: 1.,
         }
@@ -331,6 +357,16 @@ impl Engine {
             length,
             message,
         });
+    }
+    /// Tells Windows where the recitation is, so synced lyrics follow it.
+    fn timeline(&mut self) {
+        if let (Some(controls), Some(current)) = (&self.controls, &self.current)
+            && current.started
+        {
+            let position = current.deck.position();
+            let _ = controls.timeline(position, current.deck.length, self.speed);
+            self.timed = Instant::now();
+        }
     }
     fn load(&mut self, urls: Vec<String>) -> Result<Deck, String> {
         self.decks += 1;
@@ -450,6 +486,9 @@ impl Engine {
             self.emit(token, Status::Error, position, length, message);
         } else if current.started {
             self.emit(token, Status::Progress, position, length, String::new());
+            if self.timed.elapsed() >= Duration::from_secs(1) {
+                self.timeline();
+            }
         }
     }
     fn pause(&mut self, pause: bool) {
@@ -478,6 +517,7 @@ impl Engine {
         let (token, length) = (current.token, current.deck.length);
         let position = current.deck.position();
         self.emit(token, status, position, length, String::new());
+        self.timeline();
     }
     fn run(mut self, commands: Receiver<Command>) {
         loop {
@@ -515,6 +555,7 @@ impl Engine {
                     if let Some(controls) = &self.controls {
                         let _ = controls.show(&now);
                     }
+                    self.timeline();
                 }
                 Ok(Command::Stream(id, signal)) => self.signal(id, signal),
                 Err(RecvTimeoutError::Timeout) => self.poll(),
