@@ -2814,25 +2814,6 @@ fn lyric(text: &str, progress: f64) -> Option<String> {
     }
     Some(last)
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lyric_moves_through_the_whole_translation() {
-        let text = "And We have put before them a barrier and behind them a barrier and covered them, so they do not see.";
-        let mut shown: Vec<String> = vec![];
-        for step in 0..=100 {
-            let line = lyric(text, f64::from(step) / 100.).unwrap();
-            assert!(line.chars().count() <= LYRIC, "{line}");
-            if shown.last() != Some(&line) {
-                shown.push(line);
-            }
-        }
-        assert_eq!(shown.join(" "), text);
-        assert_eq!(lyric("  ", 0.5), None);
-    }
-}
 fn parse_color(value: &str) -> Option<[u8; 3]> {
     let hex = value.strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -2854,5 +2835,24 @@ fn section_color(glyph: &str) -> &'static str {
         "hard-drives" => TEAL,
         "heart" => ROSE,
         _ => "",
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lyric_moves_through_the_whole_translation() {
+        let text = "And We have put before them a barrier and behind them a barrier and covered them, so they do not see.";
+        let mut shown: Vec<String> = vec![];
+        for step in 0..=100 {
+            let line = lyric(text, f64::from(step) / 100.).unwrap();
+            assert!(line.chars().count() <= LYRIC, "{line}");
+            if shown.last() != Some(&line) {
+                shown.push(line);
+            }
+        }
+        assert_eq!(shown.join(" "), text);
+        assert_eq!(lyric("  ", 0.5), None);
     }
 }
