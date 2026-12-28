@@ -138,6 +138,15 @@ impl Player {
     }
 }
 
+const NO_TRANSLATION: &str = "The spoken translation of this ayah could not be loaded. Nothing was skipped.";
+/// Whether a file named by its ayah's number in the whole Quran is ayah `number`.
+fn is_ayah_file(url: &str, number: u16) -> bool {
+    url.rsplit('/')
+        .next()
+        .and_then(|name| name.strip_suffix(".mp3"))
+        .is_some_and(|name| name.parse() == Ok(number))
+}
+
 struct App {
     store: Store,
     api: Arc<Api>,
@@ -487,6 +496,25 @@ impl App {
             && self.player.repeats <= 0
             && self.voice().is_some()
     }
+    /// The spoken translation of exactly this ayah. An address that cannot be shown to
+    /// belong to it is never played.
+    fn voice_urls(&self, s: u16, a: u16) -> Option<Vec<String>> {
+        let voice = self.voice()?;
+        let list = self.values.get(&Request::Audio(s, voice.clone()))?;
+        if self.count(s) == 0 || rows(list).len() != usize::from(self.count(s)) {
+            return None;
+        }
+        let number = (1..s).map(|s| self.count(s)).sum::<u16>() + a;
+        let mut urls = self.audio_urls(s, a, &voice)?;
+        urls.retain(|url| is_ayah_file(url, number));
+        if voice == "aq:ur.khan" {
+            // The same recording from a second host.
+            urls.push(format!(
+                "https://everyayah.com/data/translations/urdu_shamshad_ali_khan_46kbps/{s:03}{a:03}.mp3"
+            ));
+        }
+        Some(urls)
+    }
     fn audio_urls(&self, s: u16, a: u16, reciter: &str) -> Option<Vec<String>> {
         let list = self.values.get(&Request::Audio(s, reciter.to_owned()))?;
         let urls = rows(list).get(usize::from(a.checked_sub(1)?))?;
@@ -523,32 +551,36 @@ impl App {
         }
         let voice = self.voice();
         if let Some(voice) = &voice {
-            let key = Request::Audio(s, voice.clone());
-            if !self.values.contains_key(&key) && !self.errors.contains_key(&key) {
-                self.request(key);
-                return;
+            // The surah list tells which file belongs to which ayah.
+            for key in [Request::Surahs, Request::Audio(s, voice.clone())] {
+                if !self.values.contains_key(&key) && !self.errors.contains_key(&key) {
+                    self.request(key);
+                    return;
+                }
             }
         }
-        let spoken = || self.audio_urls(s, a, voice.as_deref()?);
         let reciter = &self.player.reciter;
         let target = if self.player.basmala { [1, 1] } else { [s, a] };
         let urls = if self.player.translating {
-            spoken()
+            self.voice_urls(s, a)
         } else {
             self.audio_urls(target[0], target[1], reciter)
         };
         let Some(urls) = urls.filter(|urls| !urls.is_empty()) else {
             self.player.pending = false;
-            if self.player.translating {
-                self.advance();
-                return;
-            }
             self.player.state = Playback::Error;
-            self.player.error = Some("This reciter’s audio for this ayah is unavailable.".into());
+            self.player.error = Some(
+                if self.player.translating {
+                    NO_TRANSLATION
+                } else {
+                    "This reciter’s audio for this ayah is unavailable."
+                }
+                .into(),
+            );
             return;
         };
         let next = if self.translation_next() {
-            spoken()
+            self.voice_urls(s, a)
         } else {
             self.next_verse()
                 .and_then(|[s, a]| self.audio_urls(s, a, reciter))
@@ -730,6 +762,10 @@ impl App {
                 .remove(&Request::Audio(s, self.player.reciter.clone()));
             self.errors
                 .remove(&Request::Audio(1, self.player.reciter.clone()));
+            if let Some(voice) = self.voice() {
+                self.errors.remove(&Request::Surahs);
+                self.errors.remove(&Request::Audio(s, voice));
+            }
             self.queue_play(self.player.position);
         }
     }
@@ -783,11 +819,13 @@ impl App {
                 self.last_audio_draw = Instant::now();
             }
             AudioStatus::Ended => self.advance(),
-            // A missing translation must not stop the recitation.
-            AudioStatus::Error if self.player.translating => self.advance(),
             AudioStatus::Error => {
                 self.player.state = Playback::Error;
-                self.player.error = Some(event.message);
+                self.player.error = Some(if self.player.translating {
+                    NO_TRANSLATION.into()
+                } else {
+                    event.message
+                });
             }
         }
         true
@@ -1440,5 +1478,18 @@ fn main() {
     ) && error.kind() != io::ErrorKind::BrokenPipe
     {
         eprintln!("Quran connection to Fenn failed: {error}");
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_ayahs_own_file_is_accepted() {
+        let url = "https://cdn.islamic.network/quran/audio/64/ur.khan/3709.mp3";
+        assert!(is_ayah_file(url, 3709));
+        assert!(!is_ayah_file(url, 3708));
+        assert!(!is_ayah_file(url, 709));
+        assert!(!is_ayah_file("https://cdn.islamic.network/3709/", 3709));
     }
 }
