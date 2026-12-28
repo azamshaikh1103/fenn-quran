@@ -2738,7 +2738,15 @@ impl App {
     }
     pub fn views(&self) -> Vec<(&'static str, Value)> {
         let mut output = vec![("tile", node!("tile","view":self.tile()))];
-        let badge = if self.store.settings.notch && self.live() && self.as_lyrics().is_none() {
+        // Between ayahs the lyrics of the last one are still up.
+        let lyrics = if self.player.state == Playback::Loading {
+            self.now_playing
+                .as_ref()
+                .is_some_and(|n| n.lyrics.is_some() && n.state != Shown::Stopped)
+        } else {
+            self.as_lyrics().is_some()
+        };
+        let badge = if self.store.settings.notch && self.live() && !lyrics {
             json!({"kind":"ring","progress":self.chapter_progress(),"label":self.pill_label()})
         } else {
             Value::Null
