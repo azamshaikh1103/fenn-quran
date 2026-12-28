@@ -2934,17 +2934,103 @@ fn surah_lyrics(intro: &str, ayahs: &[&str], lengths: &[u64]) -> (String, Vec<(u
     }
     (timed.join("\n"), slots)
 }
-fn lyric_lines(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = vec![];
-    for word in text.split_whitespace() {
-        match lines.last_mut() {
-            Some(line) if line.chars().count() + word.chars().count() < LYRIC => {
-                line.push(' ');
-                line.push_str(word);
+/// English words that start a clause, start a phrase, or leave a line hanging.
+/// Other languages break by their punctuation.
+const CLAUSE: [&str; 20] = [
+    "and", "because", "but", "except", "if", "lest", "nor", "or", "so", "that", "then", "unless",
+    "until", "when", "where", "which", "while", "who", "whom", "whose",
+];
+const PHRASE: [&str; 14] = [
+    "after", "among", "as", "before", "by", "for", "from", "in", "on", "over", "than", "to",
+    "upon", "with",
+];
+const HANGING: [&str; 64] = [
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "did", "do", "does", "for",
+    "from", "had", "has", "have", "he", "her", "his", "i", "if", "in", "into", "is", "it", "its",
+    "may", "my", "no", "not", "of", "on", "or", "our", "shall", "she", "should", "so", "than",
+    "that", "the", "their", "then", "these", "they", "this", "those", "to", "upon", "was", "we",
+    "were", "when", "which", "who", "whom", "whose", "will", "with", "would", "you", "your",
+];
+
+/// How bad it is to end a line after `word` when `next` follows.
+fn break_cost(word: &str, next: &str, bracketed: bool) -> usize {
+    let bare = |w: &str| {
+        w.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    let last = word
+        .trim_end_matches(['"', '\'', '”', '’', ')', ']', '»'])
+        .chars()
+        .last()
+        .unwrap_or(' ');
+    let next_word = bare(next);
+    let pause = if ends_sentence(word) {
+        0
+    } else if matches!(last, ',' | '،' | '-' | '–' | '—') {
+        4
+    } else {
+        let hanging = if HANGING.contains(&bare(word).as_str()) {
+            16
+        } else {
+            0
+        };
+        hanging
+            + if next.starts_with(['[', '(']) || CLAUSE.contains(&next_word.as_str()) {
+                9
+            } else if PHRASE.contains(&next_word.as_str()) {
+                13
+            } else {
+                24
             }
-            _ => lines.push(word.into()),
+    };
+    pause + if bracketed { 10 } else { 0 }
+}
+fn ends_sentence(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', '”', '’', ')', ']', '»'])
+        .ends_with(['.', ';', ':', '?', '!', '۔', '।', '؛', '؟'])
+}
+/// Splits a translation where a reader would pause, so each line makes sense alone.
+/// Picks the set of breaks with the lowest total cost.
+fn lyric_lines(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let sizes: Vec<usize> = words.iter().map(|w| w.chars().count()).collect();
+    let mut depth = 0i32;
+    // best[j] is the cost of the first j words and where their last line starts.
+    let mut best = vec![(0, 0)];
+    for end in 1..=words.len() {
+        let word = words[end - 1];
+        depth += word.matches(['[', '(']).count() as i32;
+        depth -= word.matches([']', ')']).count() as i32;
+        let after = words
+            .get(end)
+            .map_or(0, |next| break_cost(word, next, depth > 0));
+        let mut size = 0;
+        let mut sentences = 0;
+        let mut choice = (usize::MAX, 0);
+        for start in (0..end).rev() {
+            size += sizes[start] + usize::from(start + 1 < end);
+            if start + 1 < end {
+                if size > LYRIC {
+                    break;
+                }
+                sentences += usize::from(ends_sentence(words[start]));
+            }
+            let short = 18usize.saturating_sub(size);
+            let cost = best[start].0 + after + 8 + sentences * 10 + short;
+            if cost < choice.0 {
+                choice = (cost, start);
+            }
         }
+        best.push(choice);
     }
+    let mut lines = vec![];
+    let mut end = words.len();
+    while end > 0 {
+        let start = best[end].1;
+        lines.push(words[start..end].join(" "));
+        end = start;
+    }
+    lines.reverse();
     lines
 }
 fn parse_color(value: &str) -> Option<[u8; 3]> {
@@ -2987,6 +3073,22 @@ mod tests {
         }
         assert_eq!(shown.join(" "), text);
         assert_eq!(lyric("  ", 0.5), None);
+    }
+    #[test]
+    fn lines_break_where_a_reader_would_pause() {
+        let text = "And David became certain that We had tried him, and he asked forgiveness \
+            of his Lord and fell down bowing [in prostration] and turned in repentance [to Allah].";
+        assert_eq!(
+            lyric_lines(text),
+            [
+                "And David became certain",
+                "that We had tried him,",
+                "and he asked forgiveness of his Lord",
+                "and fell down bowing [in prostration]",
+                "and turned in repentance [to Allah].",
+            ]
+        );
+        assert!(lyric_lines("").is_empty());
     }
     #[test]
     fn a_surah_is_one_track_with_a_slot_per_ayah() {
