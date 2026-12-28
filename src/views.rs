@@ -1,6 +1,6 @@
 use crate::{
     App, Playback, Screen,
-    audio::{NowPlaying, Shown},
+    audio::{NowPlaying, Shown, Span},
     api::{Request, is_arabic, numeral, rows, str_at},
     font::{SIZES, Style, fallback},
     store::{PAGE, reference},
@@ -457,27 +457,68 @@ impl App {
         let data = self.data(&Request::Translation(s, st.translations.first()?.clone()))?;
         let value = rows(if data.is_array() { data } else { &data["ayahs"] })
             .get(usize::from(a.checked_sub(1)?))?;
-        // QuranEnc rows with footnotes are [translation, footnotes].
-        value.as_str().or_else(|| value[0].as_str())
+        Some(plain(value))
     }
     /// Fenn cuts a badge's label short, but gives lyrics room and moves them with
     /// the recitation, so the translation goes there when it can.
-    fn as_lyrics(&self) -> Option<String> {
+    pub(crate) fn lyrics_request(&self) -> Option<Request> {
+        let st = &self.store.settings;
         self.store.lyrics.as_ref()?;
-        if self.player.length == 0 {
+        let [s, _] = self
+            .player
+            .verse
+            .filter(|_| st.notch && st.notch_translation)?;
+        Some(Request::Translation(s, st.translations.first()?.clone()))
+    }
+    fn has_lyrics(&self) -> bool {
+        self.lyrics_request()
+            .is_some_and(|key| self.data(&key).is_some())
+    }
+    pub(crate) fn lyrics_track(&self, request: Request, artist: &str) -> Option<Track> {
+        let Request::Translation(s, _) = &request else {
             return None;
-        }
-        Some(synced(self.spoken()?, self.player.length)).filter(|l| !l.is_empty())
+        };
+        let data = self.data(&request)?;
+        let ayahs: Vec<&str> = rows(if data.is_array() { data } else { &data["ayahs"] })
+            .iter()
+            .map(plain)
+            .collect();
+        let intro = if matches!(s, 1 | 9) { "" } else { "Bismillah" };
+        let (synced, slots) = surah_lyrics(intro, &ayahs);
+        let total = slots.last().map_or(0, |(start, length)| start + length);
+        Some(Track {
+            request,
+            artist: artist.into(),
+            synced,
+            slots,
+            total,
+        })
+    }
+    /// Where the current ayah sits in the track Windows shows.
+    pub(crate) fn span(&self) -> Option<Span> {
+        let [_, a] = self.player.verse?;
+        let Some(track) = &self.track else {
+            return Some(Span {
+                start: 0,
+                length: self.player.length,
+                total: self.player.length,
+            });
+        };
+        let slot = if self.player.basmala { 0 } else { usize::from(a) };
+        let &(start, length) = track.slots.get(slot)?;
+        Some(Span {
+            start,
+            length,
+            total: track.total,
+        })
     }
     pub(crate) fn media(&self) -> Option<NowPlaying> {
         let [s, a] = self.player.verse?;
-        let lyrics = self.as_lyrics();
+        let lyrics = self.has_lyrics();
         let name = self.name(s);
         // Fenn reads lyrics once per title, so a title without them must differ.
-        let title = if self.player.basmala {
-            format!("{name} · Bismillah")
-        } else if lyrics.is_some() {
-            format!("{name} · Ayah {a}")
+        let title = if lyrics {
+            format!("Surah {name}")
         } else {
             format!("{name} {s}:{a}")
         };
@@ -2738,15 +2779,7 @@ impl App {
     }
     pub fn views(&self) -> Vec<(&'static str, Value)> {
         let mut output = vec![("tile", node!("tile","view":self.tile()))];
-        // Between ayahs the lyrics of the last one are still up.
-        let lyrics = if self.player.state == Playback::Loading {
-            self.now_playing
-                .as_ref()
-                .is_some_and(|n| n.lyrics.is_some() && n.state != Shown::Stopped)
-        } else {
-            self.as_lyrics().is_some()
-        };
-        let badge = if self.store.settings.notch && self.live() && !lyrics {
+        let badge = if self.store.settings.notch && self.live() && !self.has_lyrics() {
             json!({"kind":"ring","progress":self.chapter_progress(),"label":self.pill_label()})
         } else {
             Value::Null
@@ -2836,23 +2869,52 @@ fn lyric(text: &str, progress: f64) -> Option<String> {
     }
     Some(last)
 }
-/// The same lines as LRC lyrics for a recitation of `length` milliseconds.
-fn synced(text: &str, length: u64) -> String {
-    let lines = lyric_lines(text);
-    let total: usize = lines.iter().map(|l| l.chars().count()).sum();
-    let mut before = 0;
+/// A surah's translation as one track of synced lyrics.
+pub(crate) struct Track {
+    pub request: Request,
+    pub artist: String,
+    pub synced: String,
+    /// Start and length of the Bismillah, then of each ayah, in milliseconds.
+    pub slots: Vec<(u64, u64)>,
+    pub total: u64,
+}
+/// QuranEnc rows with footnotes are [translation, footnotes].
+fn plain(value: &Value) -> &str {
+    value
+        .as_str()
+        .or_else(|| value[0].as_str())
+        .unwrap_or_default()
+}
+/// LRC lyrics for a surah. How long each ayah is recited isn't known ahead, so it
+/// gets a slot by the length of its translation, and playback is mapped onto that.
+fn surah_lyrics(intro: &str, ayahs: &[&str]) -> (String, Vec<(u64, u64)>) {
+    let parts: Vec<_> = std::iter::once(&intro)
+        .chain(ayahs)
+        .map(|text| lyric_lines(text))
+        .collect();
+    let letters = |lines: &[String]| lines.iter().map(|l| l.chars().count() as u64).sum::<u64>();
+    // LRC minutes have two digits, so a long surah gets less time per letter.
+    let all: u64 = parts.iter().map(|lines| letters(lines)).sum();
+    let pace = (5_000_000 / all.max(1)).clamp(1, 110);
+    let mut start = 0;
     let mut timed = vec![];
-    for line in lines {
-        let at = length * before as u64 / total as u64 / 10;
-        timed.push(format!(
-            "[{:02}:{:02}.{:02}] {line}",
-            at / 6000,
-            at / 100 % 60,
-            at % 100
-        ));
-        before += line.chars().count();
+    let mut slots = vec![];
+    for lines in parts {
+        let length = (letters(&lines) * pace).max(1000);
+        slots.push((start, length));
+        let mut at = start;
+        for line in lines {
+            timed.push(format!(
+                "[{:02}:{:02}.{:02}] {line}",
+                at / 60_000,
+                at / 1000 % 60,
+                at / 10 % 100
+            ));
+            at += line.chars().count() as u64 * pace;
+        }
+        start += length;
     }
-    timed.join("\n")
+    (timed.join("\n"), slots)
 }
 fn lyric_lines(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = vec![];
@@ -2909,11 +2971,20 @@ mod tests {
         assert_eq!(lyric("  ", 0.5), None);
     }
     #[test]
-    fn synced_lines_share_the_recitation_by_length() {
-        let half = "a".repeat(40);
-        let text = format!("{half} {half}");
-        let expected = format!("[00:00.00] {half}\n[01:05.50] {half}");
-        assert_eq!(synced(&text, 131_000), expected);
-        assert_eq!(synced(" ", 1000), "");
+    fn a_surah_is_one_track_with_a_slot_per_ayah() {
+        let long = "a".repeat(40);
+        let two = format!("{long} {long}");
+        let (synced, slots) = surah_lyrics("Bismillah", &[&two, "", "Short"]);
+        assert_eq!(
+            synced,
+            format!("[00:00.00] Bismillah\n[00:01.00] {long}\n[00:05.40] {long}\n[00:10.80] Short")
+        );
+        assert_eq!(
+            slots,
+            [(0, 1000), (1000, 8800), (9800, 1000), (10800, 1000)]
+        );
+        let (synced, slots) = surah_lyrics("", &vec![two.as_str(); 2000]);
+        assert_eq!(slots.len(), 2001);
+        assert!(synced.lines().all(|l| l.as_bytes()[3] == b':'));
     }
 }

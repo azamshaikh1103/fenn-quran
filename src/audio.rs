@@ -31,16 +31,24 @@ pub enum Command {
     Volume(f64),
     Speed(f64),
     Show(NowPlaying),
+    Place(Span),
     Stream(u64, Signal),
     Quit,
+}
+/// Where the current ayah sits, in milliseconds, in the track Windows shows.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Span {
+    pub start: u64,
+    pub length: u64,
+    pub total: u64,
 }
 /// What Windows shows on its media controls.
 #[derive(Clone, Eq, PartialEq)]
 pub struct NowPlaying {
     pub title: String,
     pub artist: String,
-    /// Synced lyrics for this ayah, when Fenn can show them.
-    pub lyrics: Option<String>,
+    /// Fenn has synced lyrics for this title.
+    pub lyrics: bool,
     pub state: Shown,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -291,7 +299,7 @@ impl Controls {
         let display = self.smtc.DisplayUpdater()?;
         // Fenn looks for lyrics for anything typed as music, and goes online when
         // it has none saved.
-        if now.lyrics.is_some() {
+        if now.lyrics {
             display.SetType(MediaPlaybackType::Music)?;
             let music = display.MusicProperties()?;
             music.SetTitle(&HSTRING::from(&now.title))?;
@@ -332,6 +340,7 @@ struct Engine {
     next: Option<Deck>,
     decks: u64,
     timed: Instant,
+    span: Option<Span>,
     volume: f64,
     speed: f64,
 }
@@ -345,6 +354,7 @@ impl Engine {
             next: None,
             decks: 0,
             timed: Instant::now(),
+            span: None,
             volume: 0.8,
             speed: 1.,
         }
@@ -360,11 +370,14 @@ impl Engine {
     }
     /// Tells Windows where the recitation is, so synced lyrics follow it.
     fn timeline(&mut self) {
-        if let (Some(controls), Some(current)) = (&self.controls, &self.current)
+        if let (Some(controls), Some(current), Some(span)) =
+            (&self.controls, &self.current, self.span)
             && current.started
         {
-            let position = current.deck.position();
-            let _ = controls.timeline(position, current.deck.length, self.speed);
+            let scale = span.length as f64 / current.deck.length.max(1) as f64;
+            let inside = (current.deck.position() as f64 * scale) as u64;
+            let position = span.start + inside.min(span.length.saturating_sub(1));
+            let _ = controls.timeline(position, span.total, self.speed * scale);
             self.timed = Instant::now();
         }
     }
@@ -374,6 +387,7 @@ impl Engine {
     }
     fn play(&mut self, token: u64, urls: Vec<String>, next: Vec<String>, offset: u64) {
         self.current = None;
+        self.span = None;
         let ready = self
             .next
             .take()
@@ -486,7 +500,7 @@ impl Engine {
             self.emit(token, Status::Error, position, length, message);
         } else if current.started {
             self.emit(token, Status::Progress, position, length, String::new());
-            if self.timed.elapsed() >= Duration::from_secs(1) {
+            if self.timed.elapsed() >= Duration::from_millis(500) {
                 self.timeline();
             }
         }
@@ -555,6 +569,9 @@ impl Engine {
                     if let Some(controls) = &self.controls {
                         let _ = controls.show(&now);
                     }
+                }
+                Ok(Command::Place(span)) => {
+                    self.span = Some(span);
                     self.timeline();
                 }
                 Ok(Command::Stream(id, signal)) => self.signal(id, signal),

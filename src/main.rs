@@ -164,6 +164,8 @@ struct App {
     last_audio_draw: Instant,
     pill: String,
     now_playing: Option<audio::NowPlaying>,
+    track: Option<views::Track>,
+    placed: Option<(u64, audio::Span)>,
     page_open: bool,
     taskbar: bool,
     preview: bool,
@@ -239,6 +241,8 @@ impl App {
             last_audio_draw: now,
             pill: String::new(),
             now_playing: None,
+            track: None,
+            placed: None,
             page_open: false,
             taskbar: false,
             preview: false,
@@ -630,21 +634,41 @@ impl App {
     }
     /// Keeps Windows' media controls on the ayah being recited.
     fn show_media(&mut self) {
-        // The title stays on the last ayah until the next one starts and its length is known.
         if self.audio.is_none() || self.player.state == Playback::Loading {
             return;
         }
-        let now = self.media();
-        if now != self.now_playing {
-            if let Some(now) = &now {
-                if let Some(synced) = &now.lyrics {
-                    let length = self.player.length;
-                    self.store
-                        .save_lyrics(&now.title, &now.artist, synced, length);
-                }
-                self.command(Audio::Show(now.clone()));
+        let lyrics = self.lyrics_request();
+        if lyrics.as_ref().is_some_and(|key| self.pending.contains(key)) {
+            return;
+        }
+        let Some(now) = self.media() else {
+            return;
+        };
+        // The whole surah is one track, because Fenn takes seconds to load lyrics.
+        if !now.lyrics {
+            self.track = None;
+        } else if self
+            .track
+            .as_ref()
+            .is_none_or(|t| Some(&t.request) != lyrics.as_ref() || t.artist != now.artist)
+            && let Some(track) = lyrics.and_then(|key| self.lyrics_track(key, &now.artist))
+        {
+            self.store
+                .save_lyrics(&now.title, &now.artist, &track.synced, track.total);
+            self.track = Some(track);
+        }
+        if self.now_playing.as_ref() != Some(&now) {
+            self.command(Audio::Show(now.clone()));
+            self.now_playing = Some(now);
+        }
+        if self.player.length > 0
+            && let Some(span) = self.span()
+        {
+            let placed = Some((self.player.token, span));
+            if self.placed != placed {
+                self.command(Audio::Place(span));
+                self.placed = placed;
             }
-            self.now_playing = now;
         }
     }
     fn retry(&mut self) {
