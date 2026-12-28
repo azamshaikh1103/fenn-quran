@@ -1,5 +1,6 @@
 use crate::{
     App, Playback, Screen,
+    audio::{NowPlaying, Shown},
     api::{Request, is_arabic, numeral, rows, str_at},
     font::{SIZES, Style, fallback},
     store::{PAGE, reference},
@@ -438,6 +439,35 @@ impl App {
         self.player
             .verse
             .map_or_else(|| "Quran".into(), |[s, a]| format!("{s}:{a}"))
+    }
+    /// The pill's text: the translation, a line at a time like lyrics, or the reference.
+    pub(crate) fn pill_label(&self) -> String {
+        self.pill_line().unwrap_or_else(|| self.ref_label())
+    }
+    fn pill_line(&self) -> Option<String> {
+        let st = &self.store.settings;
+        if !st.notch_translation || self.player.basmala {
+            return None;
+        }
+        let [s, a] = self.player.verse?;
+        let data = self.data(&Request::Translation(s, st.translations.first()?.clone()))?;
+        let value = rows(if data.is_array() { data } else { &data["ayahs"] })
+            .get(usize::from(a.checked_sub(1)?))?;
+        // QuranEnc rows with footnotes are [translation, footnotes].
+        let text = value.as_str().or_else(|| value[0].as_str())?;
+        lyric(text, self.player.progress())
+    }
+    pub(crate) fn media(&self) -> Option<NowPlaying> {
+        let [s, a] = self.player.verse?;
+        Some(NowPlaying {
+            title: format!("{} {s}:{a}", self.name(s)),
+            artist: self.narrator(&self.player.reciter),
+            state: match self.player.state {
+                Playback::Playing | Playback::Loading => Shown::Playing,
+                Playback::Paused => Shown::Paused,
+                Playback::Idle | Playback::Error => Shown::Stopped,
+            },
+        })
     }
     fn chapter_progress(&self) -> f64 {
         let [s, a] = self.player.verse.unwrap_or(self.reader);
@@ -1295,7 +1325,13 @@ impl App {
                 .collect(),
             between,
         ));
-        for ed in &self.store.settings.translations {
+        for ed in self
+            .store
+            .settings
+            .translations
+            .iter()
+            .filter(|_| self.store.settings.show_translation)
+        {
             let key = Request::Translation(s, ed.clone());
             if let Some(error) = self.errors.get(&key) {
                 blocks.push(self.banner(
@@ -2193,6 +2229,13 @@ impl App {
                         ROSE,
                     ),
                     self.setting_row(
+                        "Translation on the notch",
+                        "Follows the recitation, like lyrics",
+                        Some(toggle("set:notch_translation", st.notch_translation)),
+                        "translate",
+                        ROSE,
+                    ),
+                    self.setting_row(
                         "Show on Fenn's taskbar",
                         "What's playing, with controls on click",
                         Some(toggle("set:taskbar", st.taskbar)),
@@ -2568,7 +2611,7 @@ impl App {
         }
         if let Some(r) = &lib.session {
             let mut detail = format!("{} · Ayah {}", self.name(r.s), r.a);
-            if let Some(reciter) = self.known_reciter(&r.reciter) {
+            if let Some(reciter) = self.known_reciter(&self.store.settings.reciter) {
                 detail.push_str(&format!(" · {}", str_at(reciter, "name")));
             }
             items.extend([
@@ -2673,7 +2716,7 @@ impl App {
     pub fn views(&self) -> Vec<(&'static str, Value)> {
         let mut output = vec![("tile", node!("tile","view":self.tile()))];
         let badge = if self.store.settings.notch && self.live() {
-            json!({"kind":"ring","progress":self.chapter_progress(),"label":self.ref_label()})
+            json!({"kind":"ring","progress":self.chapter_progress(),"label":self.pill_label()})
         } else {
             Value::Null
         };
@@ -2742,6 +2785,52 @@ impl App {
                 {"id":"nav:home","icon":"house","tooltip":"Home: all surahs"}])));
         }
         output
+    }
+}
+/// Longest line of translation on the pill, in characters.
+const LYRIC: usize = 34;
+
+/// The line of `text` being recited at `progress` (0 to 1). Recitations carry no
+/// word timing, so each line is given time in proportion to its length.
+fn lyric(text: &str, progress: f64) -> Option<String> {
+    let mut lines: Vec<String> = vec![];
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + word.chars().count() < LYRIC => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.into()),
+        }
+    }
+    let total: usize = lines.iter().map(|l| l.chars().count()).sum();
+    let mut left = progress * total as f64;
+    let last = lines.pop()?;
+    for line in lines {
+        left -= line.chars().count() as f64;
+        if left < 0. {
+            return Some(line);
+        }
+    }
+    Some(last)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lyric_moves_through_the_whole_translation() {
+        let text = "And We have put before them a barrier and behind them a barrier and covered them, so they do not see.";
+        let mut shown: Vec<String> = vec![];
+        for step in 0..=100 {
+            let line = lyric(text, f64::from(step) / 100.).unwrap();
+            assert!(line.chars().count() <= LYRIC, "{line}");
+            if shown.last() != Some(&line) {
+                shown.push(line);
+            }
+        }
+        assert_eq!(shown.join(" "), text);
+        assert_eq!(lyric("  ", 0.5), None);
     }
 }
 fn parse_color(value: &str) -> Option<[u8; 3]> {

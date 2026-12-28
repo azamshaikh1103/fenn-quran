@@ -49,6 +49,7 @@ enum Message {
     Host(Input),
     Data(Request, Result<Value, String>),
     Audio(audio::Event),
+    Button(audio::Button),
     Eof,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -120,6 +121,7 @@ struct Player {
     basmala: bool,
     repeats: i32,
     range: Option<Verse>,
+    range_surah: u16,
     loop_range: bool,
     error: Option<String>,
     pending: bool,
@@ -160,6 +162,8 @@ struct App {
     sleep: usize,
     sleep_at: Option<Instant>,
     last_audio_draw: Instant,
+    pill: String,
+    now_playing: Option<audio::NowPlaying>,
     page_open: bool,
     taskbar: bool,
     preview: bool,
@@ -233,6 +237,8 @@ impl App {
             sleep: 0,
             sleep_at: None,
             last_audio_draw: now,
+            pill: String::new(),
+            now_playing: None,
             page_open: false,
             taskbar: false,
             preview: false,
@@ -257,10 +263,14 @@ impl App {
     }
     fn ensure_reader(&mut self, s: u16) {
         self.request(Request::Text(s));
-        if self.store.settings.show_translation {
-            for edition in self.store.settings.translations.clone() {
-                self.request(Request::Translation(s, edition));
-            }
+        let st = &self.store.settings;
+        let wanted = if st.show_translation {
+            st.translations.len()
+        } else {
+            usize::from(st.notch && st.notch_translation)
+        };
+        for edition in st.translations.iter().take(wanted).cloned().collect::<Vec<_>>() {
+            self.request(Request::Translation(s, edition));
         }
     }
     fn refresh_translations(&mut self) {
@@ -388,9 +398,15 @@ impl App {
     fn prepare_audio(&mut self) {
         if self.audio.is_none() {
             let sender = self.sender.clone();
-            let (engine, _) = audio::start(move |event| {
-                let _ = sender.send(Message::Audio(event));
-            });
+            let presses = self.sender.clone();
+            let engine = audio::start(
+                move |event| {
+                    let _ = sender.send(Message::Audio(event));
+                },
+                move |button| {
+                    let _ = presses.send(Message::Button(button));
+                },
+            );
             self.audio = Some(engine);
             self.command(Audio::Volume(self.store.settings.volume));
             self.command(Audio::Speed(SPEEDS[self.store.settings.speed]));
@@ -411,6 +427,7 @@ impl App {
         self.player.repeats = REPEATS[self.store.settings.repeat].max(0);
         self.player.basmala =
             allow_basmala && a == 1 && !matches!(s, 1 | 9) && self.store.settings.basmala_audio;
+        self.scope_range(s);
         if self.player.range.is_some_and(|[lo, hi]| a < lo || a > hi) {
             self.player.loop_range = false;
         }
@@ -419,6 +436,14 @@ impl App {
         self.prune();
         self.follow(forced);
         self.queue_play(0);
+    }
+    /// A range only means something in the surah it was set for.
+    fn scope_range(&mut self, s: u16) {
+        if self.player.range_surah != s {
+            self.player.range_surah = s;
+            self.player.range = None;
+            self.player.loop_range = false;
+        }
     }
     fn queue_play(&mut self, offset: u64) {
         self.player.token = self.player.token.wrapping_add(1);
@@ -583,13 +608,37 @@ impl App {
                 if let Some(verse) = self.player.verse {
                     self.play(verse, false, true);
                 } else if let Some(session) = self.store.library.session.clone() {
-                    self.store.settings.reciter = session.reciter;
-                    self.store.save_settings();
                     self.play([session.s, session.a], false, true);
                 } else {
                     self.play(self.reader, true, true);
                 }
             }
+        }
+    }
+    fn press(&mut self, button: audio::Button) -> bool {
+        use audio::Button;
+        let playing = matches!(self.player.state, Playback::Playing | Playback::Loading);
+        match button {
+            Button::Play if !playing => self.toggle_play(),
+            Button::Pause if playing => self.toggle_play(),
+            Button::Stop => self.halt(),
+            Button::Next => self.step(1),
+            Button::Previous => self.step(-1),
+            Button::Play | Button::Pause => return false,
+        }
+        true
+    }
+    /// Keeps Windows' media controls on the ayah being recited.
+    fn show_media(&mut self) {
+        if self.audio.is_none() {
+            return;
+        }
+        let now = self.media();
+        if now != self.now_playing {
+            if let Some(now) = &now {
+                self.command(Audio::Show(now.clone()));
+            }
+            self.now_playing = now;
         }
     }
     fn retry(&mut self) {
@@ -641,9 +690,12 @@ impl App {
             }
             AudioStatus::Paused => self.player.state = Playback::Paused,
             AudioStatus::Progress => {
-                if self.last_audio_draw.elapsed() < Duration::from_millis(850) {
+                let pill = self.pill_label();
+                if self.last_audio_draw.elapsed() < Duration::from_millis(850) && pill == self.pill
+                {
                     return false;
                 }
+                self.pill = pill;
                 self.last_audio_draw = Instant::now();
             }
             AudioStatus::Ended => self.advance(),
@@ -833,6 +885,7 @@ impl App {
                     "basmala_audio" => st.basmala_audio = enabled,
                     "follow" => st.follow = enabled,
                     "notch" => st.notch = enabled,
+                    "notch_translation" => st.notch_translation = enabled,
                     "taskbar" => st.taskbar = enabled,
                     "cache" => {
                         st.cache = enabled;
@@ -846,7 +899,7 @@ impl App {
             }
         }
         self.store.save_settings();
-        if name == "show_translation" {
+        if matches!(name, "show_translation" | "notch" | "notch_translation") {
             self.refresh_translations();
         }
         true
@@ -1039,6 +1092,7 @@ impl App {
             "set" => return self.setting(tail, kind, &value),
             "range" => {
                 let [s, a] = self.player.verse.unwrap_or(self.reader);
+                self.scope_range(s);
                 let mut range = self.player.range.unwrap_or([a, a]);
                 if tail == "on" {
                     self.player.loop_range = value.as_bool() == Some(true);
@@ -1251,6 +1305,7 @@ fn run(mut app: App, inbox: Receiver<Message>, mut out: impl Write) -> io::Resul
             }
             Ok(Message::Data(req, result)) => app.complete(req, result),
             Ok(Message::Audio(event)) => app.on_audio(event),
+            Ok(Message::Button(button)) => app.press(button),
             Ok(Message::Eof) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => false,
         };
@@ -1258,6 +1313,7 @@ fn run(mut app: App, inbox: Receiver<Message>, mut out: impl Write) -> io::Resul
         if started && dirty {
             app.last_use = Instant::now();
             app.trimmed = false;
+            app.show_media();
             for (surface, value) in app.views() {
                 let line = value.to_string();
                 let mut hasher = DefaultHasher::new();

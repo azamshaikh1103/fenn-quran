@@ -40,6 +40,7 @@ pub struct Settings {
     pub cache: bool,
     pub arabic_font: String,
     pub notch: bool,
+    pub notch_translation: bool,
     pub taskbar: bool,
 }
 impl Default for Settings {
@@ -61,6 +62,7 @@ impl Default for Settings {
             cache: true,
             arabic_font: "auto".into(),
             notch: true,
+            notch_translation: true,
             taskbar: true,
         }
     }
