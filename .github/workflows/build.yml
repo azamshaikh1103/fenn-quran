@@ -1,0 +1,27 @@
+name: Build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo build --release --locked
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
+      - run: cargo test --release --locked
+        if: ${{ !cancelled() }}
+      - run: node tests/protocol.cjs
+        if: ${{ !cancelled() }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: fenn-quran
+          path: |
+            target/release/fenn-quran.exe
+            plugin.toml
