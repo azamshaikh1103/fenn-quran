@@ -446,7 +446,7 @@ impl App {
     }
     fn pill_line(&self) -> Option<String> {
         let st = &self.store.settings;
-        if !st.notch_translation || self.player.basmala {
+        if !st.notch || !st.notch_translation || self.player.basmala {
             return None;
         }
         let [s, a] = self.player.verse?;
@@ -457,11 +457,19 @@ impl App {
         let text = value.as_str().or_else(|| value[0].as_str())?;
         lyric(text, self.player.progress())
     }
+    /// While media plays, Fenn's pill shows its title in place of the plugin's
+    /// badge, so the title carries the translation line.
     pub(crate) fn media(&self) -> Option<NowPlaying> {
         let [s, a] = self.player.verse?;
+        let place = format!("{} {s}:{a}", self.name(s));
+        let reciter = self.narrator(&self.player.reciter);
+        let (title, subtitle) = match self.pill_line().filter(|_| self.live()) {
+            Some(line) => (line, format!("{place} · {reciter}")),
+            None => (place, reciter),
+        };
         Some(NowPlaying {
-            title: format!("{} {s}:{a}", self.name(s)),
-            artist: self.narrator(&self.player.reciter),
+            title,
+            subtitle,
             state: match self.player.state {
                 Playback::Playing | Playback::Loading => Shown::Playing,
                 Playback::Paused => Shown::Paused,

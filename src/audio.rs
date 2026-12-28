@@ -37,7 +37,7 @@ pub enum Command {
 #[derive(Clone, Eq, PartialEq)]
 pub struct NowPlaying {
     pub title: String,
-    pub artist: String,
+    pub subtitle: String,
     pub state: Shown,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -286,10 +286,11 @@ impl Controls {
     fn show(&self, now: &NowPlaying) -> windows::core::Result<()> {
         self.smtc.SetIsEnabled(true)?;
         let display = self.smtc.DisplayUpdater()?;
-        display.SetType(MediaPlaybackType::Music)?;
-        let music = display.MusicProperties()?;
-        music.SetTitle(&HSTRING::from(&now.title))?;
-        music.SetArtist(&HSTRING::from(&now.artist))?;
+        // Fenn looks up song lyrics online for anything typed as music.
+        display.SetType(MediaPlaybackType::Video)?;
+        let video = display.VideoProperties()?;
+        video.SetTitle(&HSTRING::from(&now.title))?;
+        video.SetSubtitle(&HSTRING::from(&now.subtitle))?;
         display.Update()?;
         self.smtc.SetPlaybackStatus(match now.state {
             Shown::Playing => MediaPlaybackStatus::Playing,
