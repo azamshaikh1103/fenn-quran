@@ -139,6 +139,7 @@ impl Player {
 }
 
 const NO_TRANSLATION: &str = "The spoken translation of this ayah could not be loaded. Nothing was skipped.";
+const CUT_TRANSLATION: &str = "The recording of this ayah's translation is cut off at its source, so it was not played. Press Next to go on.";
 /// Whether a file named by its ayah's number in the whole Quran is ayah `number`.
 fn is_ayah_file(url: &str, number: u16) -> bool {
     url.rsplit('/')
@@ -496,10 +497,17 @@ impl App {
             && self.player.repeats <= 0
             && self.voice().is_some()
     }
+    fn incomplete(&self, s: u16, a: u16) -> bool {
+        self.voice()
+            .is_some_and(|voice| store::INCOMPLETE.contains(&(voice.as_str(), [s, a])))
+    }
     /// The spoken translation of exactly this ayah. An address that cannot be shown to
     /// belong to it is never played.
     fn voice_urls(&self, s: u16, a: u16) -> Option<Vec<String>> {
         let voice = self.voice()?;
+        if self.incomplete(s, a) {
+            return None;
+        }
         let list = self.values.get(&Request::Audio(s, voice.clone()))?;
         if self.count(s) == 0 || rows(list).len() != usize::from(self.count(s)) {
             return None;
@@ -570,7 +578,9 @@ impl App {
             self.player.pending = false;
             self.player.state = Playback::Error;
             self.player.error = Some(
-                if self.player.translating {
+                if self.player.translating && self.incomplete(s, a) {
+                    CUT_TRANSLATION
+                } else if self.player.translating {
                     NO_TRANSLATION
                 } else {
                     "This reciter’s audio for this ayah is unavailable."

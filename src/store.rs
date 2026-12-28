@@ -28,6 +28,8 @@ pub const SPOKEN: [(&str, &str); 3] = [
     ("Urdu", "aq:ur.khan"),
     ("English", "aq:en.walk"),
 ];
+/// Recordings that are cut off partway at every source, so they are never played.
+pub const INCOMPLETE: [(&str, Verse); 1] = [("aq:ur.khan", [60, 10])];
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
